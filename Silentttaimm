@@ -1,0 +1,731 @@
+--[[
+    UNIVERSAL SILENT AIM v3.0 – Always-On Passive System
+    Features:
+    - Always-on (no toggle, activates immediately)
+    - Silent aim (redirects bullets/raycasts)
+    - Circle crosshair with center dot
+    - Enemy head indicators (green dots above heads)
+    - Head-only targeting with wall checks
+    - Team checks (skips same-team players)
+    - Mobile compatible
+    - FOV configurable
+    - Clean memory management
+]]
+
+-- ============================================================
+-- CONFIGURATION (Edit these values)
+-- ============================================================
+local CONFIG = {
+    FOV = 150,                      -- Radius of the circle crosshair in pixels
+    AimPart = "Head",               -- Part to target (only "Head")
+    Prediction = 0,                 -- No prediction per requirements
+    Notification = false,           -- Silent mode (no notifications)
+    ShowCrosshair = true,           -- Show the circle crosshair
+    ShowEnemyIndicators = true,     -- Show green dots above enemy heads
+    CrosshairColor = Color3.fromRGB(0, 255, 0), -- Neon green
+    CrosshairSize = 150,            -- Size of the crosshair (2x FOV)
+    EnemyDotSize = 6,               -- Size of enemy head indicator dots
+    MaxTargetDistance = 500,        -- Maximum distance to target (studs)
+}
+
+-- ============================================================
+-- IMPORTS & SETUP
+-- ============================================================
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local LocalPlayer = Players.LocalPlayer
+local Camera = workspace.CurrentCamera
+
+-- ============================================================
+-- STATE
+-- ============================================================
+local IsActive = true                -- Always active
+local LockedTarget = nil
+local CurrentTarget = nil
+local EnemyIndicators = {}           -- Map of player -> Drawing object
+local Connections = {}
+local DrawingObjects = {}
+local NotificationCooldown = false
+
+-- ============================================================
+-- TEAM CHECK SYSTEM
+-- ============================================================
+local function IsEnemy(player)
+    if player == LocalPlayer then return false end
+    
+    -- Check Teams service
+    local localTeam = LocalPlayer.Team
+    local targetTeam = player.Team
+    
+    if localTeam and targetTeam then
+        if localTeam == targetTeam then
+            return false -- Same team = not enemy
+        end
+    end
+    
+    -- Check character Team property
+    local localChar = LocalPlayer.Character
+    local targetChar = player.Character
+    
+    if localChar and targetChar then
+        local localTeamProp = localChar:FindFirstChild("Team")
+        local targetTeamProp = targetChar:FindFirstChild("Team")
+        
+        if localTeamProp and targetTeamProp then
+            if localTeamProp.Value == targetTeamProp.Value then
+                return false
+            end
+        end
+        
+        -- Check TeamColor property
+        local localTeamColor = localChar:FindFirstChild("TeamColor")
+        local targetTeamColor = targetChar:FindFirstChild("TeamColor")
+        
+        if localTeamColor and targetTeamColor then
+            if localTeamColor.Value == targetTeamColor.Value then
+                return false
+            end
+        end
+    end
+    
+    -- Check custom attributes (common in some games)
+    if player:FindFirstChild("Team") then
+        if LocalPlayer:FindFirstChild("Team") then
+            if player.Team.Value == LocalPlayer.Team.Value then
+                return false
+            end
+        end
+    end
+    
+    -- If no team data found, treat as enemy (fail open)
+    return true
+end
+
+-- ============================================================
+-- WALL CHECK SYSTEM
+-- ============================================================
+local function HasLineOfSight(targetPos)
+    local cameraPos = Camera.CFrame.Position
+    local direction = (targetPos - cameraPos)
+    local distance = direction.Magnitude
+    
+    if distance > CONFIG.MaxTargetDistance then
+        return false
+    end
+    
+    local ray = Ray.new(cameraPos, direction.Unit * distance)
+    
+    local hit, position = workspace:FindPartOnRayWithIgnoreList(ray, {LocalPlayer.Character, Camera})
+    
+    if hit then
+        -- Check if the hit part is the target's head
+        if hit == LockedTarget and LockedTarget and LockedTarget.Head then
+            return true
+        end
+        
+        -- Check if the hit is part of the target's character
+        local hitParent = hit.Parent
+        if hitParent then
+            local target = LockedTarget
+            if target and target.Player and target.Player.Character then
+                if hitParent == target.Player.Character then
+                    return true
+                end
+            end
+        end
+        
+        -- If we hit something before the target, no line of sight
+        return false
+    end
+    
+    return true
+end
+
+-- ============================================================
+-- DRAWING API SETUP
+-- ============================================================
+local function SetupDrawing()
+    -- Check if Drawing API is available
+    local hasDrawing = pcall(function() return Drawing.new("Circle") end)
+    
+    if hasDrawing then
+        -- Use Drawing API (more performant)
+        local circle = Drawing.new("Circle")
+        circle.Radius = CONFIG.FOV
+        circle.Thickness = 2
+        circle.Color = CONFIG.CrosshairColor
+        circle.Transparency = 0.7
+        circle.Filled = false
+        circle.Visible = CONFIG.ShowCrosshair
+        circle.ZIndex = 999
+        table.insert(DrawingObjects, circle)
+        
+        local dot = Drawing.new("Circle")
+        dot.Radius = 4
+        dot.Color = CONFIG.CrosshairColor
+        dot.Transparency = 0.9
+        dot.Filled = true
+        dot.Visible = false
+        dot.ZIndex = 1000
+        table.insert(DrawingObjects, dot)
+        
+        -- Inner ring (subtle)
+        local innerRing = Drawing.new("Circle")
+        innerRing.Radius = CONFIG.FOV * 0.6
+        innerRing.Thickness = 1
+        innerRing.Color = CONFIG.CrosshairColor
+        innerRing.Transparency = 0.4
+        innerRing.Filled = false
+        innerRing.Visible = CONFIG.ShowCrosshair
+        innerRing.ZIndex = 999
+        table.insert(DrawingObjects, innerRing)
+        
+        return {
+            Circle = circle,
+            Dot = dot,
+            InnerRing = innerRing,
+            Type = "Drawing"
+        }
+    else
+        -- Fallback to ScreenGui
+        local screenGui = Instance.new("ScreenGui")
+        screenGui.Name = "SilentAimCrosshair"
+        screenGui.Parent = LocalPlayer.PlayerGui
+        screenGui.ResetOnSpawn = false
+        screenGui.IgnoreGuiInset = true
+        table.insert(DrawingObjects, screenGui)
+        
+        local size = CONFIG.FOV * 2
+        
+        -- Outer circle
+        local circle = Instance.new("ImageLabel")
+        circle.Size = UDim2.new(0, size, 0, size)
+        circle.Position = UDim2.new(0.5, -size/2, 0.5, -size/2)
+        circle.BackgroundTransparency = 1
+        circle.Image = "rbxassetid://13188750956" -- Circle asset
+        circle.ImageColor3 = CONFIG.CrosshairColor
+        circle.ImageTransparency = 0.3
+        circle.Visible = CONFIG.ShowCrosshair
+        circle.Parent = screenGui
+        
+        -- Inner circle
+        local innerRing = Instance.new("ImageLabel")
+        innerRing.Size = UDim2.new(0, size * 0.6, 0, size * 0.6)
+        innerRing.Position = UDim2.new(0.5, -size * 0.3, 0.5, -size * 0.3)
+        innerRing.BackgroundTransparency = 1
+        innerRing.Image = "rbxassetid://13188750956"
+        innerRing.ImageColor3 = CONFIG.CrosshairColor
+        innerRing.ImageTransparency = 0.5
+        innerRing.Visible = CONFIG.ShowCrosshair
+        innerRing.Parent = screenGui
+        
+        -- Center dot
+        local dot = Instance.new("Frame")
+        dot.Size = UDim2.new(0, 6, 0, 6)
+        dot.Position = UDim2.new(0.5, -3, 0.5, -3)
+        dot.BackgroundColor3 = CONFIG.CrosshairColor
+        dot.BorderSizePixel = 0
+        dot.Visible = false
+        dot.Parent = screenGui
+        
+        local dotCorner = Instance.new("UICorner")
+        dotCorner.CornerRadius = UDim.new(1, 0)
+        dotCorner.Parent = dot
+        
+        return {
+            ScreenGui = screenGui,
+            Circle = circle,
+            InnerRing = innerRing,
+            Dot = dot,
+            Type = "ScreenGui"
+        }
+    end
+end
+
+-- ============================================================
+-- ENEMY HEAD INDICATORS
+-- ============================================================
+local function UpdateEnemyIndicators()
+    if not CONFIG.ShowEnemyIndicators then return end
+    
+    local activePlayers = {}
+    
+    -- Check all players
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer and IsEnemy(player) then
+            local char = player.Character
+            if char then
+                local humanoid = char:FindFirstChild("Humanoid")
+                if humanoid and humanoid.Health > 0 then
+                    local head = char:FindFirstChild("Head")
+                    if head then
+                        -- Check line of sight
+                        local hasLOS = HasLineOfSight(head.Position)
+                        if hasLOS then
+                            activePlayers[player] = true
+                            
+                            -- Create or update indicator
+                            if not EnemyIndicators[player] then
+                                if Crosshair.Type == "Drawing" then
+                                    local dot = Drawing.new("Circle")
+                                    dot.Radius = CONFIG.EnemyDotSize / 2
+                                    dot.Color = Color3.fromRGB(0, 255, 0)
+                                    dot.Transparency = 0.8
+                                    dot.Filled = true
+                                    dot.ZIndex = 999
+                                    table.insert(DrawingObjects, dot)
+                                    EnemyIndicators[player] = dot
+                                else
+                                    -- ScreenGui fallback not supported for dynamic world indicators
+                                    -- Just use Drawing API or skip
+                                end
+                            end
+                            
+                            -- Update position
+                            local indicator = EnemyIndicators[player]
+                            if indicator and indicator.Update then
+                                local screenPos, onScreen = Camera:WorldToViewportPoint(head.Position + Vector3.new(0, 2, 0))
+                                if onScreen then
+                                    indicator.Position = Vector2.new(screenPos.X, screenPos.Y)
+                                    indicator.Visible = true
+                                else
+                                    indicator.Visible = false
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    
+    -- Remove indicators for inactive players
+    for player, indicator in pairs(EnemyIndicators) do
+        if not activePlayers[player] then
+            if indicator and indicator.Remove then
+                pcall(function()
+                    indicator:Remove()
+                end)
+            end
+            EnemyIndicators[player] = nil
+        end
+    end
+end
+
+-- ============================================================
+-- CROSSHAIR RENDERER
+-- ============================================================
+local Crosshair = SetupDrawing()
+
+local function UpdateCrosshair()
+    if not Crosshair then return end
+    
+    local viewport = Camera.ViewportSize
+    local centerX = viewport.X / 2
+    local centerY = viewport.Y / 2
+    
+    if Crosshair.Type == "Drawing" then
+        Crosshair.Circle.Position = Vector2.new(centerX, centerY)
+        Crosshair.InnerRing.Position = Vector2.new(centerX, centerY)
+        Crosshair.Dot.Position = Vector2.new(centerX, centerY)
+        
+        -- Check for valid target in FOV
+        local hasTarget = false
+        local target = GetTargetInFOV()
+        if target then
+            CurrentTarget = target
+            hasTarget = true
+            Crosshair.Dot.Visible = true
+            Crosshair.Circle.Color = Color3.fromRGB(0, 255, 0)
+        else
+            Crosshair.Dot.Visible = false
+            Crosshair.Circle.Color = CONFIG.CrosshairColor
+        end
+    else
+        -- ScreenGui version
+        local size = CONFIG.FOV * 2
+        Crosshair.Circle.Size = UDim2.new(0, size, 0, size)
+        Crosshair.Circle.Position = UDim2.new(0.5, -size/2, 0.5, -size/2)
+        Crosshair.InnerRing.Size = UDim2.new(0, size * 0.6, 0, size * 0.6)
+        Crosshair.InnerRing.Position = UDim2.new(0.5, -size * 0.3, 0.5, -size * 0.3)
+        
+        local hasTarget = false
+        local target = GetTargetInFOV()
+        if target then
+            CurrentTarget = target
+            hasTarget = true
+            Crosshair.Dot.Visible = true
+            Crosshair.Circle.ImageColor3 = Color3.fromRGB(0, 255, 0)
+        else
+            Crosshair.Dot.Visible = false
+            Crosshair.Circle.ImageColor3 = CONFIG.CrosshairColor
+        end
+    end
+end
+
+-- ============================================================
+-- TARGETING SYSTEM
+-- ============================================================
+local function GetTargetInFOV()
+    if not IsActive then return nil end
+    
+    local bestTarget = nil
+    local bestScore = math.huge
+    
+    local cameraCF = Camera.CFrame
+    local cameraPos = cameraCF.Position
+    local lookVector = cameraCF.LookVector
+    
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer and IsEnemy(player) then
+            local char = player.Character
+            if char then
+                local humanoid = char:FindFirstChild("Humanoid")
+                if humanoid and humanoid.Health > 0 then
+                    local head = char:FindFirstChild("Head")
+                    if head then
+                        local targetPos = head.Position
+                        
+                        -- Wall check
+                        if not HasLineOfSight(targetPos) then
+                            continue
+                        end
+                        
+                        local screenPos, onScreen = Camera:WorldToViewportPoint(targetPos)
+                        
+                        if onScreen then
+                            local viewport = Camera.ViewportSize
+                            local centerX = viewport.X / 2
+                            local centerY = viewport.Y / 2
+                            
+                            local distX = screenPos.X - centerX
+                            local distY = screenPos.Y - centerY
+                            local distance = math.sqrt(distX^2 + distY^2)
+                            
+                            if distance <= CONFIG.FOV then
+                                local worldDist = (targetPos - cameraPos).Magnitude
+                                local score = distance + (worldDist / 1000) * 0.2
+                                
+                                if score < bestScore then
+                                    bestScore = score
+                                    bestTarget = {
+                                        Player = player,
+                                        Head = head,
+                                        Humanoid = humanoid,
+                                        Distance = worldDist,
+                                        ScreenDist = distance
+                                    }
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    
+    return bestTarget
+end
+
+local function GetLockedTarget()
+    if not IsActive then return nil end
+    if not LockedTarget then return nil end
+    
+    -- Verify target is still valid
+    local player = LockedTarget.Player
+    if not player.Character then
+        LockedTarget = nil
+        return nil
+    end
+    
+    -- Team check
+    if not IsEnemy(player) then
+        LockedTarget = nil
+        return nil
+    end
+    
+    local humanoid = player.Character:FindFirstChild("Humanoid")
+    if not humanoid or humanoid.Health <= 0 then
+        LockedTarget = nil
+        return nil
+    end
+    
+    local head = player.Character:FindFirstChild("Head")
+    if not head then
+        LockedTarget = nil
+        return nil
+    end
+    
+    -- Wall check
+    if not HasLineOfSight(head.Position) then
+        LockedTarget = nil
+        return nil
+    end
+    
+    -- Update reference
+    LockedTarget.Head = head
+    LockedTarget.Humanoid = humanoid
+    
+    return LockedTarget
+end
+
+-- ============================================================
+-- SILENT AIM HOOKS
+-- ============================================================
+local function SetupRaycastHook()
+    local originalFindPartOnRay = workspace.FindPartOnRay
+    local originalFindPartOnRayWithIgnoreList = workspace.FindPartOnRayWithIgnoreList
+    
+    local function HookedFindPartOnRay(workspace, ray, ignoreList)
+        if IsActive then
+            local target = GetLockedTarget() or GetTargetInFOV()
+            if target and target.Head then
+                -- Check target is alive
+                if target.Humanoid and target.Humanoid.Health > 0 then
+                    -- Redirect ray to target's head
+                    local origin = ray.Origin
+                    local direction = (target.Head.Position - origin).Unit
+                    local newRay = Ray.new(origin, direction * ray.Direction.Magnitude)
+                    return originalFindPartOnRay(workspace, newRay, ignoreList)
+                end
+            end
+        end
+        return originalFindPartOnRay(workspace, ray, ignoreList)
+    end
+    
+    local function HookedFindPartOnRayWithIgnoreList(workspace, ray, ignoreList)
+        if IsActive then
+            local target = GetLockedTarget() or GetTargetInFOV()
+            if target and target.Head then
+                if target.Humanoid and target.Humanoid.Health > 0 then
+                    local origin = ray.Origin
+                    local direction = (target.Head.Position - origin).Unit
+                    local newRay = Ray.new(origin, direction * ray.Direction.Magnitude)
+                    return originalFindPartOnRayWithIgnoreList(workspace, newRay, ignoreList)
+                end
+            end
+        end
+        return originalFindPartOnRayWithIgnoreList(workspace, ray, ignoreList)
+    end
+    
+    workspace.FindPartOnRay = HookedFindPartOnRay
+    workspace.FindPartOnRayWithIgnoreList = HookedFindPartOnRayWithIgnoreList
+    
+    return function()
+        workspace.FindPartOnRay = originalFindPartOnRay
+        workspace.FindPartOnRayWithIgnoreList = originalFindPartOnRayWithIgnoreList
+    end
+end
+
+local function SetupDamageHook()
+    local success, originalTakeDamage = pcall(function()
+        return getrawmetatable(game).__index.TakeDamage
+    end)
+    
+    if not success then
+        local mt = getrawmetatable(game)
+        if mt and mt.__index then
+            originalTakeDamage = mt.__index.TakeDamage
+        end
+    end
+    
+    if originalTakeDamage then
+        local function HookedTakeDamage(self, amount, ...)
+            if IsActive then
+                local target = GetLockedTarget() or GetTargetInFOV()
+                if target and target.Humanoid and self == target.Humanoid then
+                    if target.Humanoid.Health > 0 then
+                        return originalTakeDamage(self, amount, ...)
+                    end
+                    return nil
+                end
+            end
+            return originalTakeDamage(self, amount, ...)
+        end
+        
+        local mt = getrawmetatable(game)
+        if mt then
+            mt.__index.TakeDamage = HookedTakeDamage
+        end
+        
+        return function()
+            if mt then
+                mt.__index.TakeDamage = originalTakeDamage
+            end
+        end
+    end
+    
+    return function() end
+end
+
+-- ============================================================
+-- CLEANUP FUNCTION
+-- ============================================================
+local function Cleanup()
+    -- Restore hooks
+    for _, cleanup in ipairs(Connections) do
+        pcall(cleanup)
+    end
+    Connections = {}
+    
+    -- Clean up Drawing objects
+    for _, obj in ipairs(DrawingObjects) do
+        pcall(function()
+            if obj and obj.Destroy then
+                obj:Destroy()
+            end
+        end)
+    end
+    DrawingObjects = {}
+    
+    -- Clean up enemy indicators
+    for _, indicator in pairs(EnemyIndicators) do
+        pcall(function()
+            if indicator and indicator.Remove then
+                indicator:Remove()
+            end
+        end)
+    end
+    EnemyIndicators = {}
+    
+    -- Reset state
+    IsActive = false
+    LockedTarget = nil
+    CurrentTarget = nil
+    
+    print("🔫 Silent Aim unloaded - Cleanup complete")
+end
+
+-- ============================================================
+-- INITIALIZATION
+-- ============================================================
+local function Initialize()
+    -- Setup hooks
+    local cleanup1 = SetupRaycastHook()
+    table.insert(Connections, cleanup1)
+    
+    local cleanup2 = SetupDamageHook()
+    table.insert(Connections, cleanup2)
+    
+    -- Crosshair update loop
+    local crosshairConnection
+    crosshairConnection = RunService.RenderStepped:Connect(function()
+        UpdateCrosshair()
+        
+        -- Auto-lock if no target
+        if IsActive and not LockedTarget then
+            local target = GetTargetInFOV()
+            if target then
+                LockedTarget = target
+            end
+        end
+        
+        -- Verify locked target
+        if LockedTarget then
+            local valid = GetLockedTarget()
+            if not valid then
+                LockedTarget = nil
+            end
+        end
+        
+        -- Update enemy indicators
+        UpdateEnemyIndicators()
+    end)
+    
+    table.insert(Connections, function()
+        crosshairConnection:Disconnect()
+    end)
+    
+    -- Player removed cleanup
+    local playerRemovedConnection
+    playerRemovedConnection = Players.PlayerRemoving:Connect(function(player)
+        if LockedTarget and LockedTarget.Player == player then
+            LockedTarget = nil
+        end
+        if EnemyIndicators[player] then
+            pcall(function()
+                EnemyIndicators[player]:Remove()
+            end)
+            EnemyIndicators[player] = nil
+        end
+    end)
+    
+    table.insert(Connections, function()
+        playerRemovedConnection:Disconnect()
+    end)
+    
+    -- Character added/removed handlers
+    local characterAddedConnection
+    characterAddedConnection = Players.PlayerAdded:Connect(function(player)
+        player.CharacterAdded:Connect(function()
+            -- Reset indicator if it exists
+            if EnemyIndicators[player] then
+                pcall(function()
+                    EnemyIndicators[player]:Remove()
+                end)
+                EnemyIndicators[player] = nil
+            end
+        end)
+    end)
+    
+    table.insert(Connections, function()
+        characterAddedConnection:Disconnect()
+    end)
+    
+    print("🔫 Universal Silent Aim v3.0 loaded - Always On")
+    print("⚙️ FOV: " .. CONFIG.FOV .. "px | Head only | Team checks active")
+    print("🎯 Enemy indicators active | Wall checks active")
+end
+
+-- ============================================================
+-- START
+-- ============================================================
+local success, err = pcall(Initialize)
+if not success then
+    warn("Silent Aim failed to initialize:", err)
+    Cleanup()
+end
+
+-- ============================================================
+-- UNLOAD HANDLER
+-- ============================================================
+game:GetService("RunService").Stepped:Connect(function()
+    if not script or not script.Enabled then
+        Cleanup()
+    end
+end)
+
+-- ============================================================
+-- RETURN API FOR EXTERNAL USE
+-- ============================================================
+return {
+    IsActive = function() return IsActive end,
+    Cleanup = Cleanup,
+    SetFOV = function(newFOV)
+        CONFIG.FOV = newFOV
+        if Crosshair then
+            if Crosshair.Type == "Drawing" then
+                Crosshair.Circle.Radius = newFOV
+                Crosshair.InnerRing.Radius = newFOV * 0.6
+            else
+                local size = newFOV * 2
+                Crosshair.Circle.Size = UDim2.new(0, size, 0, size)
+                Crosshair.Circle.Position = UDim2.new(0.5, -size/2, 0.5, -size/2)
+                Crosshair.InnerRing.Size = UDim2.new(0, size * 0.6, 0, size * 0.6)
+                Crosshair.InnerRing.Position = UDim2.new(0.5, -size * 0.3, 0.5, -size * 0.3)
+            end
+        end
+    end,
+    Toggle = function()
+        IsActive = not IsActive
+        if not IsActive then
+            LockedTarget = nil
+            for _, indicator in pairs(EnemyIndicators) do
+                pcall(function() indicator:Remove() end)
+            end
+            EnemyIndicators = {}
+        end
+        print("Silent Aim " .. (IsActive and "Enabled" or "Disabled"))
+    end
+}
